@@ -65,6 +65,29 @@ export const listAllSuiCoins = async ({ client, owner, coinType }: ListAllSuiCoi
       })
     }
 
+    // `hasNextPage` and the cursor are the only two continuation signals, so a
+    // page claiming more data while handing back nothing to follow leaves the
+    // coin set truncated — and indistinguishable from a complete one. Fail
+    // CLOSED. The page bound below cannot cover this: it only fires on a TRUTHY
+    // cursor, the exact opposite condition.
+    //
+    // The check is falsy, not `== null`, because both transports can express
+    // "no cursor" as an empty string:
+    //   - gRPC (`@mysten/sui/src/grpc/core.ts`) derives `hasNextPage` from
+    //     `nextPageToken !== undefined` but `cursor` from its truthiness, and an
+    //     empty `Uint8Array` is a truthy object — an explicitly-empty page token
+    //     therefore yields `hasNextPage: true` with `cursor: ''`.
+    //   - GraphQL (React Native) passes the server's `pageInfo` straight
+    //     through, and a Relay connection legally reports a null `endCursor` for
+    //     an empty page.
+    // A normally-terminated page is unaffected on both: gRPC omits the token
+    // (`hasNextPage: false`) and GraphQL reports `hasNextPage: false`.
+    if (page.hasNextPage && !page.cursor) {
+      throw new Error(
+        `listAllSuiCoins: page ${pages + 1} for ${owner} (${coinType}) reports hasNextPage with no cursor — refusing to build a send from a truncated coin set`
+      )
+    }
+
     cursor = page.hasNextPage ? page.cursor : null
 
     if (++pages >= maxSuiCoinPages && cursor) {

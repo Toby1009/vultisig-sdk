@@ -570,7 +570,31 @@ export async function getSuiAllBalances(address: string): Promise<SuiAllBalances
       })
     }
 
-    cursor = connection.pageInfo?.hasNextPage ? connection.pageInfo.endCursor : null
+    const pageInfo = connection.pageInfo
+    // Absent pagination metadata is indistinguishable from a terminal page once
+    // it is read through `?.`, so it would end the loop and report whatever
+    // arrived as complete — the same partial-as-complete failure guarded below,
+    // one field over. Fail CLOSED, matching the malformed-connection guard
+    // above: a resolver fault arrives with a GraphQL `errors` array and throws
+    // in `suiGraphQL`, so reaching here without `hasNextPage` means the shape
+    // itself is wrong, not the wallet.
+    if (typeof pageInfo?.hasNextPage !== 'boolean') {
+      return unavailable('Sui GraphQL returned no balance pagination metadata — malformed upstream response.')
+    }
+
+    // A page claiming more data while handing back no cursor leaves nothing to
+    // follow, so the portfolio is partial — the one thing this function must
+    // never report as `ok: true`. A Relay connection legally returns a null
+    // `endCursor` for an empty page, so this needs no misbehaving endpoint; the
+    // check is falsy rather than `== null` to also cover an empty-string cursor.
+    // The page bound below cannot cover it: that only fires on a truthy cursor.
+    if (pageInfo.hasNextPage && !pageInfo.endCursor) {
+      return unavailable(
+        'Sui GraphQL reported more balance pages but returned no cursor — refusing to report a partial portfolio.'
+      )
+    }
+
+    cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null
 
     if (++pages >= SUI_BALANCES_MAX_PAGES && cursor) {
       return unavailable(

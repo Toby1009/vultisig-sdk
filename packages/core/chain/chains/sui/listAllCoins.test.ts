@@ -73,14 +73,76 @@ describe('listAllSuiCoins', () => {
     expect(listCoins).toHaveBeenCalledTimes(maxSuiCoinPages)
   })
 
-  it('does not truncate when hasNextPage is true but the cursor is null', async () => {
-    // A page that claims more data yet hands back no cursor cannot be followed;
-    // stopping is correct (and must not loop forever on `undefined`).
-    const listCoins = vi.fn().mockResolvedValue({ objects: [coinObject(0)], hasNextPage: true, cursor: null })
+  // Every falsy cursor means the same thing — nothing to follow — and each one
+  // is reachable: GraphQL (React Native) passes through a Relay connection's
+  // null `endCursor`, while gRPC can report `hasNextPage: true` alongside `''`
+  // because it derives the two fields from different predicates. Returning the
+  // pages read so far would be a truncated coin set that looks complete.
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+    ['an empty string', ''],
+  ])('fails closed when hasNextPage is true but the cursor is %s', async (_label, cursor) => {
+    const listCoins = vi.fn().mockResolvedValue({ objects: [coinObject(0)], hasNextPage: true, cursor })
+
+    await expect(listAllSuiCoins({ client: client(listCoins), owner: '0xowner', coinType: NATIVE })).rejects.toThrow(
+      /hasNextPage with no cursor/
+    )
+    // Refused on the first page — no retry, no spin on the falsy cursor.
+    expect(listCoins).toHaveBeenCalledTimes(1)
+  })
+
+  it('fails closed when the page claiming more data is empty', async () => {
+    // The Relay-legal shape: an empty page carries a null `endCursor`, so this
+    // needs no misbehaving endpoint. An empty page must not read as "done".
+    const listCoins = vi.fn().mockResolvedValue({ objects: [], hasNextPage: true, cursor: null })
+
+    await expect(listAllSuiCoins({ client: client(listCoins), owner: '0xowner', coinType: NATIVE })).rejects.toThrow(
+      /hasNextPage with no cursor/
+    )
+  })
+
+  it('treats hasNextPage as authoritative when a terminal page carries a stale cursor', async () => {
+    // The mirror of the case above: a cursor without `hasNextPage` is spent
+    // metadata, not more data. Following it would re-read or loop.
+    const listCoins = vi.fn().mockResolvedValue({ objects: [coinObject(0)], hasNextPage: false, cursor: 'stale' })
 
     await expect(
       listAllSuiCoins({ client: client(listCoins), owner: '0xowner', coinType: NATIVE })
     ).resolves.toHaveLength(1)
     expect(listCoins).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps coins from later pages when an intermediate page is empty', async () => {
+    // An empty page mid-run is legitimate as long as it advances the cursor;
+    // it must not be mistaken for the end and drop everything after it.
+    const listCoins = vi
+      .fn()
+      .mockResolvedValueOnce({ objects: [coinObject(0)], hasNextPage: true, cursor: 'c1' })
+      .mockResolvedValueOnce({ objects: [], hasNextPage: true, cursor: 'c2' })
+      .mockResolvedValueOnce({ objects: [coinObject(1)], hasNextPage: false, cursor: null })
+
+    const coins = await listAllSuiCoins({ client: client(listCoins), owner: '0xowner', coinType: NATIVE })
+
+    expect(coins.map(c => c.coinObjectId)).toEqual(['0xobj0', '0xobj1'])
+    expect(listCoins).toHaveBeenCalledTimes(3)
+  })
+
+  it('returns the full set when the last page lands exactly on the page bound', async () => {
+    // Off-by-one guard: the bound must reject only a truncated read, never a
+    // wallet that legitimately fills its final allowed page.
+    const listCoins = vi.fn().mockImplementation(() => {
+      const last = listCoins.mock.calls.length >= maxSuiCoinPages
+      return Promise.resolve({
+        objects: [coinObject(listCoins.mock.calls.length - 1)],
+        hasNextPage: !last,
+        cursor: last ? null : `c${listCoins.mock.calls.length}`,
+      })
+    })
+
+    await expect(
+      listAllSuiCoins({ client: client(listCoins), owner: '0xowner', coinType: NATIVE })
+    ).resolves.toHaveLength(maxSuiCoinPages)
+    expect(listCoins).toHaveBeenCalledTimes(maxSuiCoinPages)
   })
 })
